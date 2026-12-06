@@ -1,7 +1,7 @@
 #!/bin/bash
 ###############################################################################
 # oracle-monitor-macos.sh — DGB Oracle Health Monitor with Discord + Email Alerts (macOS)
-# Version: 2.11.2-macos.1
+# Version: 2.11.3-macos.1
 #
 # macOS port of my oracle-monitor.sh (Linux). Same checks, same quorum
 # state machine, same anti-flap logic, same DigiDollar BIP9 pre-activation
@@ -12,7 +12,7 @@
 #
 # Author: digibyte-maxi (Oracle ID 17) | @BaumerCrypto2.0 | https://x.com/BaumerCrypto2_0 — July 2026
 # SPDX-License-Identifier: MIT
-readonly SCRIPT_VERSION="2.11.2-macos.1"
+readonly SCRIPT_VERSION="2.11.3-macos.1"
 #
 # SETUP:
 #   1. Copy this script to your Mac: ~/oracle-monitor-macos.sh
@@ -56,6 +56,14 @@ readonly SCRIPT_VERSION="2.11.2-macos.1"
 #   0 */12 = every 12 hours for a full status summary (always sends)
 #
 # CHANGELOG:
+#   v2.11.3-macos.1 — Parity with Linux v2.11.3: the outbound peer alert
+#          fires only when at least one counted outbound peer is not
+#          current. The threshold is capped at the outbound total, so a
+#          thin pool where every outbound peer is current (testnet26 with
+#          no working DNS seed, DigiByte-Core/digibyte#462) stays quiet,
+#          and --dry-run prints "(capped at N outbound)" when the cap
+#          applies. check_peer_versions is still byte-identical to Linux
+#          except the one process-substitution read (bash 3.2).
 #   v2.11.2-macos.1 — Parity with Linux v2.11.2. Lines where nothing
 #          was judged start with 🔵 instead of ℹ️ (easier to tell from ✅
 #          in an email summary; Bob, @vicos59, #digidollar, 2026-11-03),
@@ -549,7 +557,9 @@ PEER_VERSION_CHECK="yes"
 PEER_MIN_VERSION=""
 MIN_ACCEPTED_VERSION=""
 # Alert when fewer than this many OUTBOUND peers report the minimum or
-# newer. 0 = never alert (the summary lines still show).
+# newer and at least one outbound peer does not (v2.11.3: a node whose
+# outbound peers are all current never alerts, however few it has).
+# 0 = never alert (the summary lines still show).
 PEER_MIN_COMPAT_OUT=4
 # Consecutive 5-minute passes on the other side before the alert fires or
 # recovers. 1 = no debounce.
@@ -1343,7 +1353,7 @@ peer_maxconnections() {
     if [ -n "$mc" ] && [ "$mc" -eq "$mc" ] 2>/dev/null; then echo "$mc"; else echo "125"; fi
 }
 
-# --- Check 14: Peer version census (v2.11.0, report only; card v2.11.1) ---
+# --- Check 14: Peer version census (v2.11.0, report only; card v2.11.1; alert rule v2.11.3) ---
 # shenger asked in #digidollar (2026-11-01) for a peer minimum-version
 # check. This is the report-only version: it NEVER calls disconnectnode
 # or setban. subver is free text any peer can set, and an IP ban outlives
@@ -1384,7 +1394,9 @@ peer_maxconnections() {
 #
 # Alert: 5-minute pass only, outbound only (outbound peers are the node's
 # own choice, which is where a partition would show). Fires when outbound
-# current < PEER_MIN_COMPAT_OUT with at least one counted outbound peer.
+# current < PEER_MIN_COMPAT_OUT AND at least one counted outbound peer is
+# not current. v2.11.3: the threshold is capped at the outbound total, so
+# a thin pool where every outbound peer is current never fires.
 # Symmetric debounce: the latch flips only after PEER_DEBOUNCE_PASSES
 # consecutive passes on the other side, for the alert AND the recovery.
 # No data (RPC failure, zero counted outbound) holds the state as is, so
@@ -1487,11 +1499,23 @@ check_peer_versions() {
     [ -f "$latch" ] && latched=true
 
     # Evaluate the alert condition only when it is meaningful.
+    # v2.11.3: the threshold is capped at the outbound peers the node
+    # actually has, so the alert needs at least one counted outbound peer
+    # that is not current. A thin pool where every outbound peer is current
+    # (testnet26 at 3 of 3, 2026-12-06, no working DNS seed) is not a
+    # version problem and stays quiet; Low Peers covers a node that is
+    # nearly cut off.
+    local eff_thr="$thr"
+    if [ "$out_total" -lt "$eff_thr" ]; then eff_thr="$out_total"; fi
     local cond="hold"
     if [ "$thr" -eq 0 ]; then
         cond="off"
     elif [ "$out_total" -gt 0 ]; then
-        if [ "$oc" -lt "$thr" ]; then cond="low"; else cond="ok"; fi
+        if [ "$oc" -lt "$eff_thr" ]; then cond="low"; else cond="ok"; fi
+    fi
+    local cap_note=""
+    if [ "$thr" -gt 0 ] && [ "$out_total" -gt 0 ] && [ "$eff_thr" -ne "$thr" ]; then
+        cap_note=" (capped at ${eff_thr} outbound)"
     fi
 
     if [ "$SUMMARY_MODE" != true ] && [ "$DRY_RUN" != true ]; then
@@ -1538,7 +1562,7 @@ check_peer_versions() {
         local k
         k=$(cat "$streak_file" 2>/dev/null)
         [[ "$k" =~ ^[0-9]+$ ]] || k=0
-        echo "[DRY RUN] Peer census: minimum ${floor} (source: ${PEER_MIN_SOURCE:-built-in}), outbound ${oc}/${out_total} current, threshold ${thr}, debounce ${deb}, latched=${latched}, streak=${k}, condition=${cond}"
+        echo "[DRY RUN] Peer census: minimum ${floor} (source: ${PEER_MIN_SOURCE:-built-in}), outbound ${oc}/${out_total} current, threshold ${thr}${cap_note}, debounce ${deb}, latched=${latched}, streak=${k}, condition=${cond}"
         echo "[DRY RUN] Peer census detail: outbound $(peer_census_tiers "$oc" "$ob" "$ol" "$oo" "$oh"); inbound $(peer_census_tiers "$ic" "$ib" "$il" "$io" "$ih" "$iw")"
         echo "[DRY RUN] Peer versions (all, uncapped): ${vall:-none}"
     fi
@@ -1573,7 +1597,7 @@ check_peer_versions() {
         DETAILS+="🔵 ${line} (alert off in config)\n"
     elif [ "$out_total" -eq 0 ]; then
         DETAILS+="🔵 ${line} (checking)\n"
-    elif [ "$oc" -lt "$thr" ]; then
+    elif [ "$oc" -lt "$eff_thr" ]; then
         DETAILS+="🔵 ${line} (checking, below ${thr})\n"
     else
         DETAILS+="✅ ${line}\n"

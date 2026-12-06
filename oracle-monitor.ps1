@@ -1,7 +1,7 @@
 ﻿#Requires -Version 5.1
 ###############################################################################
 # oracle-monitor.ps1 — DGB Oracle Health Monitor with Discord + Email Alerts (Windows)
-# Version: 2.11.2-win.1
+# Version: 2.11.3-win.1
 #
 # Windows PowerShell port of my oracle-monitor.sh (Linux). Same checks,
 # same quorum state machine, same anti-flap logic, same DigiDollar BIP9
@@ -51,6 +51,13 @@
 #   -Config /path  Use alternate config file (enables dual-instance monitoring)
 #
 # CHANGELOG:
+#   v2.11.3-win.1 — Parity with Linux v2.11.3: the outbound peer alert
+#          fires only when at least one counted outbound peer is not
+#          current. The threshold is capped at the outbound total, so a
+#          thin pool where every outbound peer is current (testnet26 with
+#          no working DNS seed, DigiByte-Core/digibyte#462) stays quiet,
+#          and -DryRun prints "(capped at N outbound)" when the cap
+#          applies. Same state files and debounce as before.
 #   v2.11.2-win.1 — Parity with Linux v2.11.2. Lines where nothing was
 #          judged start with 🔵 instead of ℹ️ (easier to tell from ✅ in
 #          an email summary; Bob, @vicos59, #digidollar, 2026-11-03),
@@ -471,7 +478,7 @@ param(
     [string]$Config = ""
 )
 
-$SCRIPT_VERSION = "2.11.2-win.1"
+$SCRIPT_VERSION = "2.11.3-win.1"
 
 # v2.5.4-win.1: reject combined action flags (parity with the bash ports,
 # which error on e.g. --dry-run --summary; previously one silently won).
@@ -603,7 +610,9 @@ $PEER_VERSION_CHECK = "yes"
 $PEER_MIN_VERSION = ""
 $MIN_ACCEPTED_VERSION = ""
 # Alert when fewer than this many OUTBOUND peers report the minimum or
-# newer. 0 = never alert (the summary lines still show).
+# newer and at least one outbound peer does not (v2.11.3-win.1: a node
+# whose outbound peers are all current never alerts, however few it has).
+# 0 = never alert (the summary lines still show).
 $PEER_MIN_COMPAT_OUT = 4
 # Consecutive scheduled passes on the other side before the alert fires
 # or recovers. 1 = no debounce.
@@ -1487,7 +1496,7 @@ function Check-Peers {
     }
 }
 
-# --- Check 14: Peer version census (v2.11.0-win.1, report only; card v2.11.1-win.1) ---
+# --- Check 14: Peer version census (v2.11.0-win.1, report only; card v2.11.1-win.1; alert rule v2.11.3-win.1) ---
 # Port of check_peer_versions in oracle-monitor.sh v2.11.1; same tiers,
 # same outbound filter, same debounce, same state files, same card lines.
 # NEVER calls disconnectnode or setban. See the Linux comment block for the
@@ -1501,6 +1510,10 @@ function Check-Peers {
 # Outbound = connection_type outbound-full-relay, block-relay-only or
 # manual; feeler and addr-fetch skipped; no connection_type field falls
 # back to inbound -eq $false.
+# Alert (v2.11.3-win.1): fires when current outbound < $PEER_MIN_COMPAT_OUT
+# AND at least one counted outbound peer is not current. The threshold is
+# capped at the outbound total, so a thin pool where every outbound peer
+# is current never fires.
 # Health summary (v2.11.1-win.1), two lines under Peers:
 #   ✅ Peers on v9.26.6+: 16 of 20 outbound, 13 of 19 inbound, plus 2 wallets
 #   🔵 Peer versions: v9.26.4 (1) · v9.26.5 (9) · v9.26.6 (3) · v9.26.7 (26)
@@ -1684,9 +1697,16 @@ function Check-PeerVersions {
     $inNodes  = $ic + $ib + $il
     $latched = Test-Path $latch
 
+    # v2.11.3-win.1: the threshold is capped at the outbound peers the node
+    # actually has, so the alert needs at least one counted outbound peer
+    # that is not current (see the Linux comment).
+    $effThr = $thr
+    if ($outTotal -lt $effThr) { $effThr = $outTotal }
     $cond = "hold"
     if ($thr -eq 0) { $cond = "off" }
-    elseif ($outTotal -gt 0) { if ($oc -lt $thr) { $cond = "low" } else { $cond = "ok" } }
+    elseif ($outTotal -gt 0) { if ($oc -lt $effThr) { $cond = "low" } else { $cond = "ok" } }
+    $capNote = ""
+    if (($thr -gt 0) -and ($outTotal -gt 0) -and ($effThr -ne $thr)) { $capNote = " (capped at $effThr outbound)" }
 
     if ((-not $script:SUMMARY_MODE) -and (-not $script:DRY_RUN)) {
         if ($cond -eq "off") {
@@ -1734,7 +1754,7 @@ function Check-PeerVersions {
             if (-not [int]::TryParse("$kt".Trim(), [ref]$k)) { $k = 0 }
         }
         $src = if ([string]::IsNullOrEmpty($script:PeerMinSource)) { "built-in" } else { $script:PeerMinSource }
-        Write-Host "[DRY RUN] Peer census: minimum $floor (source: $src), outbound $oc/$outTotal current, threshold $thr, debounce $deb, latched=$($latched.ToString().ToLower()), streak=$k, condition=$cond"
+        Write-Host "[DRY RUN] Peer census: minimum $floor (source: $src), outbound $oc/$outTotal current, threshold $thr$capNote, debounce $deb, latched=$($latched.ToString().ToLower()), streak=$k, condition=$cond"
         $outDetail = Format-PeerCensusTiers $oc $ob $ol $oo $n["out_hs"]
         $inDetail  = Format-PeerCensusTiers $ic $ib $il $io $n["in_hs"] $iw
         Write-Host "[DRY RUN] Peer census detail: outbound $outDetail; inbound $inDetail"
@@ -1768,7 +1788,7 @@ function Check-PeerVersions {
         $script:Details.Add("🔵 $line (alert off in config)")
     } elseif ($outTotal -eq 0) {
         $script:Details.Add("🔵 $line (checking)")
-    } elseif ($oc -lt $thr) {
+    } elseif ($oc -lt $effThr) {
         $script:Details.Add("🔵 $line (checking, below $thr)")
     } else {
         $script:Details.Add("✅ $line")

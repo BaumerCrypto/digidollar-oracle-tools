@@ -229,8 +229,9 @@ $DEBUG_LOG_ROTATE = "yes"
 $DEBUG_LOG_MAX_MB = 2048
 $DEBUG_LOG_KEEP   = 1
 
-# Run the getoracleprice freshness check every Nth pass (Check 5). That
-# RPC writes ~4,780 log lines per call when debug=digidollar is on —
+# Run the getoracleprice freshness check every Nth pass (Check 5). With
+# debug=digidollar on, that RPC writes one log line per block of the 24h
+# price window, about 4,780 to 5,800 per call.
 # 3 = one price check per 15 min at the stock schedule (a third of that
 # log volume, up to 10 extra minutes' stale-price latency). 1 = every
 # pass (pre-2.7.0 behavior). Summaries always check.
@@ -369,10 +370,13 @@ $DD_ECONOMY_ENABLED = "yes"
 # block-relay-only and manual connections; short feeler and addr-fetch
 # probes are skipped, and peers still mid-handshake are counted apart.
 # One yellow alert, outbound only, when fewer than $PEER_MIN_COMPAT_OUT
-# outbound peers report the minimum or newer. It fires, and recovers, only
-# after $PEER_DEBOUNCE_PASSES consecutive scheduled passes, so the outbound
-# rebuild after a daemon restart does not flap. Inbound is reported,
-# never alerted on.
+# outbound peers report the minimum or newer and at least one counted
+# outbound peer does not. Since v2.11.3-win.1 a node whose outbound peers are
+# all current never alerts, however few it has, so a thin testnet needs
+# no change here; Low Peers covers a node that is nearly cut off. It
+# fires, and recovers, only after $PEER_DEBOUNCE_PASSES consecutive
+# scheduled passes, so the outbound rebuild after a daemon restart does
+# not flap. Inbound is reported, never alerted on.
 # Set $PEER_VERSION_CHECK = "no" to skip the getpeerinfo call entirely.
 $PEER_VERSION_CHECK = "yes"
 # Minimum version. Unset = use $MIN_ACCEPTED_VERSION (the Gitter bot's
