@@ -174,7 +174,10 @@ ORACLE_NAME="my-oracle"
 # "Chain: synced at block 178878 (test)" sitting under a Mainnet title.
 # Pin the chain explicitly on BOTH instances:
 #   Testnet:  CLI="digibyte-cli -testnet"
-#   Mainnet:  CLI="digibyte-cli -conf=$HOME/Library/Application Support/DigiByte/mainnet.conf"
+#   Mainnet:  CLI="digibyte-cli -conf=$HOME/digibyte-data/mainnet.conf"
+# CLI cannot hold a path with a space in it, and "Application Support" has
+# one. Make a link without a space once, then use it as above:
+#   ln -s "$HOME/Library/Application Support/DigiByte" "$HOME/digibyte-data"
 CLI="digibyte-cli -testnet"
 WALLET_FLAG="-rpcwallet=oracle"
 
@@ -431,7 +434,9 @@ QUORUM_HYSTERESIS=3
 #   cp ~/.oracle-monitor/config ~/.oracle-monitor-mainnet/config
 #
 #   # Edit the mainnet config to override at least:
-#   #   CLI="digibyte-cli"                          (no -testnet flag)
+#   #   CLI="digibyte-cli -conf=$HOME/digibyte-data/mainnet.conf"
+#   #                                               (NOT bare digibyte-cli, see #42;
+#   #                                               link setup in RPC Settings above)
 #   #   SWAP_THRESHOLD_MB=1500                      (dual-daemon baseline)
 #   #   QUORUM_GREEN=12, QUORUM_YELLOW=10           (tighter for production)
 #   #   NETWORK_LABEL="Mainnet"                     (shows in card titles + email subjects)

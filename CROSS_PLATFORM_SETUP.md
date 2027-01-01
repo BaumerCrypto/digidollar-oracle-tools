@@ -51,6 +51,8 @@ Here's that test sequence in full — the second block uses `Stop-Process` to ki
 
 ![Test and dry-run in PowerShell, including a Node Down alert example](alert-example-windows.png)
 
+_The images in this guide are from June 2026 (DigiByte Core RC44). The commands are the same today, but the current output has more lines and newer wording. The [README examples](README.md#discord-alert-examples) show the current summary layout._
+
 **5. Schedule it** with Task Scheduler:
 
 ```powershell
@@ -121,6 +123,8 @@ At minimum set `DISCORD_WEBHOOK`, `ORACLE_ID`, `ORACLE_NAME`, and `CLI`. If `dig
 
 ![Watch mode in macOS Terminal — full status refreshed every 60 seconds](watch-mode-macos.png)
 
+_June 2026 image: the current output has more lines and newer wording._
+
 **macOS-specific gotchas — read these, they will bite you otherwise:**
 
 - **Use the full `/Users/YOURNAME/...` path** in crontab. cron does not expand `~`.
@@ -156,6 +160,6 @@ Switching any platform from testnet to mainnet is one config line: drop the `-te
 
 ## A note on parity and testing
 
-I built these as faithful ports, not rewrites. The quorum state machine, the alert text, the band logic, the state-file format — all identical to the Linux original, so the scripts can be diffed side by side and a fix to one is a mechanical fix to the others. Version strings track the Linux release with a platform suffix (`2.11.2-win.1`, `2.11.2-macos.1`) to make the lineage explicit. A suffix can run ahead of the Linux number when a platform-only fix ships between releases, as `-win.2` did after v2.7.1. Both ports also carry a `watch` mode (live refreshing console dashboard). A unified Python version that replaces all three remains on my roadmap as v3.0 (tracked in [issue #11](https://github.com/BaumerCrypto/digidollar-oracle-tools/issues/11)).
+I built these as faithful ports, not rewrites. The quorum state machine, the alert text, the band logic, the state-file format — all identical to the Linux original, so the scripts can be diffed side by side and a fix to one is a mechanical fix to the others. Version strings track the Linux release with a platform suffix (`2.11.4-win.1`, `2.11.4-macos.1`) to make the lineage explicit. A suffix can run ahead of the Linux number when a platform-only fix ships between releases, as `-win.2` did after v2.7.1. Both ports also carry a `watch` mode (live refreshing console dashboard). A unified Python version that replaces all three remains on my roadmap as v3.0 (tracked in [issue #11](https://github.com/BaumerCrypto/digidollar-oracle-tools/issues/11)).
 
 Testing status, honestly stated: the macOS script's logic has been exercised end-to-end in a harness with mocked macOS commands and canned RC44 RPC responses — every alert path, every recovery, the one-shot dedup, and the full quorum anti-flap state machine (escalation, hysteresis dead zone, cooldown suppression and expiry, empty roster). The PowerShell port follows the same verified logic line for line and has been hand-audited against the known PowerShell 5.1 traps. It has also run in the field: an operator running it under Windows PowerShell 5.1 against a live mainnet node reported the quorum parse bug fixed in v2.7.1-win.2 ([#38](https://github.com/BaumerCrypto/digidollar-oracle-tools/issues/38)). The macOS port has no field report from a real Mac yet, so that's where you come in. I run the Linux script in production on my own oracle (slot 17); if you run one of these ports and something misbehaves, [open an issue](https://github.com/BaumerCrypto/digidollar-oracle-tools/issues) or ping me on Gitter (digibyte-maxi). Field reports from real Windows/Mac oracle setups are exactly what these need next.

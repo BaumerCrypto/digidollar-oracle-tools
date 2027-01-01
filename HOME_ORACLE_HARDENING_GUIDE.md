@@ -1252,10 +1252,10 @@ CLI="digibyte-cli"
 CLI="digibyte-cli -testnet"
 ```
 
-The 12 health checks (daemon, oracle status, chain sync, peers, price freshness, consensus status, disk, memory, swap pressure, version, NTP, quorum margin) all work the same on a home machine. The Discord webhook alerts work from home as long as you have internet access.
+The 14 health checks (daemon, oracle status, chain sync, peers, peer versions, consensus price, disk, debug.log growth, memory, swap pressure, service status, version, NTP, quorum margin) all work the same on a home machine. The Discord webhook alerts work from home as long as you have internet access.
 
 **Features you get:**
-- **DigiDollar BIP9 pre-activation guard** — until DigiDollar activates on mainnet, checks that depend on oracle activity (oracle status, price, quorum) will show ℹ️ **standby** INFO lines instead of red alerts. This is correct pre-activation behavior — you're not broken, DigiDollar just hasn't locked in yet.
+- **DigiDollar BIP9 pre-activation guard** — on a chain where DigiDollar is not active yet, checks that depend on oracle activity (oracle status, price, quorum) show 🔵 **standby** lines instead of red alerts. DigiDollar has been active on mainnet since 2026-07-17, so a healthy mainnet node shows full oracle data, not standby.
 - **Qt vs headless auto-detect** — if you're running `digibyte-qt` (GUI wallet) instead of `digibyted` (headless daemon), the monitor auto-detects and adapts. No config change needed.
 - **NETWORK_LABEL in Discord card titles** — set `NETWORK_LABEL="Home Mainnet"` (or whatever) in your config to distinguish cards if you monitor multiple boxes.
 - **Footer version stamp** on every Discord card so you know which version is running.
@@ -1273,7 +1273,7 @@ The 12 health checks (daemon, oracle status, chain sync, peers, price freshness,
 > - **Windows PowerShell:** [`oracle-monitor.ps1`](https://github.com/BaumerCrypto/digidollar-oracle-tools/blob/main/oracle-monitor.ps1) — PowerShell 5.1 and 7 compatible, zero dependencies (native JSON parsing), Task Scheduler for cron-equivalent, includes `-Watch` mode for live console dashboard.
 > - **macOS:** [`oracle-monitor-macos.sh`](https://github.com/BaumerCrypto/digidollar-oracle-tools/blob/main/oracle-monitor-macos.sh) — stock bash 3.2 compatible, `jq` is the only dependency, includes `--watch` mode.
 >
-> Both ports have the same 12 health checks as Linux (daemon, oracle, chain sync, peers, price freshness, consensus status, disk, memory, swap pressure, version, NTP, quorum margin), the same DigiDollar BIP9 pre-activation guard, the same Qt/headless auto-detect, and the same Discord card format including per-check `NETWORK_LABEL` prefixes for dual-instance monitoring. Full setup guide with platform-specific notes: [`CROSS_PLATFORM_SETUP.md`](https://github.com/BaumerCrypto/digidollar-oracle-tools/blob/main/CROSS_PLATFORM_SETUP.md).
+> Both ports have the same 14 health checks as Linux (daemon, oracle, chain sync, peers, peer versions, consensus price, disk, debug.log growth, memory, swap pressure, service status, version, NTP, quorum margin), the same DigiDollar BIP9 pre-activation guard, the same Qt/headless auto-detect, and the same Discord card format including per-check `NETWORK_LABEL` prefixes for dual-instance monitoring. Full setup guide with platform-specific notes: [`CROSS_PLATFORM_SETUP.md`](https://github.com/BaumerCrypto/digidollar-oracle-tools/blob/main/CROSS_PLATFORM_SETUP.md).
 >
 > A unified Python port (Issue #11 on my GitHub) may still land in the future as a single codebase for all three platforms, but the native ports above are the recommended path today and are actively maintained in lockstep with the Linux version.
 

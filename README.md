@@ -392,6 +392,10 @@ A long load after a restart clears by itself. Otherwise check the end of /home/Y
 If this machine runs two nodes, the process found may be the other one: check this node's own service, and set DAEMON_PROCESS.
 ```
 
+![Discord Node Not Answering alert and its recovery card](Discord_alert-NodeNotAnswering-Pair.jpg)
+
+_From a staged test on my mainnet instance: a test config answered every RPC with "Loading block index" for three passes, then went back to the real node, which was running normally the whole time. The passes ran back to back, so both cards carry the same time. In normal use the red card comes after 10 to 15 minutes._
+
 | Situation | v2.11.3 | v2.11.4 |
 |---|---|---|
 | Normal restart, under about 10 minutes to load | quiet | quiet |
@@ -412,6 +416,8 @@ Shipped cross-platform as `2.11.4` / `2.11.4-win.1` / `2.11.4-macos.1`. The Wind
 
 ### Email alert examples
 
+_The two summaries below are from v2.11.4. This machine runs two nodes, so each config sets `DAEMON_PROCESS` and each Node line names its own process._
+
 **Mainnet Health Summary, green all-clear:**
 
 ![Email alert, Mainnet Health Summary green](email-alert-mainnet.jpg)
@@ -422,7 +428,7 @@ Every check reads ✅, and the one 🔵 line is the peer version list, which is 
 
 ![Email alert, Testnet26 Health Summary with one warning](email-alert-testnet.jpg)
 
-The subject reads `🚧 Testnet26 — ⚠️ 1 Warning — Health Summary`. The label and its optional glyph are applied once, at the `send_email` chokepoint, so a dual-instance operator can sort testnet from mainnet in an inbox list without opening anything (v2.9.0, #41). The warning is real: my testnet26 node runs with the `digidollar` and `net` debug categories on, so its `debug.log` grows about 370 MB a day, and the line names those categories (v2.7.0). The monitor rotates the file at 2048 MB. Both summaries carry the DD economy line under Price, and the two show entirely separate DigiDollar economies because they are two different chains.
+The subject reads `🚧 Testnet26 — ⚠️ 1 Warning — Health Summary`. The label and its optional glyph are applied once, at the `send_email` chokepoint, so a dual-instance operator can sort testnet from mainnet in an inbox list without opening anything (v2.9.0, #41). The warning is real: my testnet26 node runs with the `digidollar` and `net` debug categories on, so its `debug.log` grows about 385 MB a day, and the line names those categories (v2.7.0). The monitor rotates the file at 2048 MB. Both summaries carry the DD economy line under Price, and the two show entirely separate DigiDollar economies because they are two different chains.
 
 **Individual Low Disk alert, showing the severity tag and the datadir call-out:**
 
@@ -493,13 +499,14 @@ Discord embeds and (v2.6.0+) plain-text emails, color-coded / severity-tagged:
 - 🔴 **Red** / `[ALERT]`, critical (daemon down, oracle stopped, chain stuck, quorum at edge or lost)
 - 🟡 **Yellow** / `[WARNING]`, warnings (low peers, low disk, disk over the warn band, debug.log growing large, stale price, degraded consensus, NTP desync, quorum getting thin, swap pressure, outbound peers below the minimum version)
 - 🟢 **Green** / `[RESOLVED]`, recovery confirmations (quorum healthy, margin improving, disk back under band, debug.log back under threshold, outbound peer versions recovered)
-- 🔵 **Blue** / `[INFO]`, 12-hour status summary, 🔵 INFO lines for standby state, and **one card per debug.log rotation** (v2.7.0, rotations are never silent)
+- 🔵 **Blue** / `[INFO]`, the `--test` card and **one card per debug.log rotation** (v2.7.0, rotations are never silent). Inside a summary, a 🔵 line means nothing was judged
+- **Health summaries** take the color of the worst result: green when every check passes, yellow for warnings, red for issues. Their email subject has no severity tag
 - **Card titles and email Subject lines** carry the `NETWORK_LABEL` from your config on *every* alert, health summaries (`Testnet26 Health Summary`), individual checks (`Mainnet — 🔴 Node Down`), and the `--test` alert, so dual-instance operators can tell which daemon fired an alert at a glance without opening the card (v2.5.3, mirrored into emails at the `send_email` chokepoint in v2.6.0)
-- **Footer** stamps the monitor version and your oracle identity on every card (e.g. `Oracle Monitor v2.7.1 — digibyte-maxi (ID 17)`). When an update is available, the footer gains a second line: `⬆️ v2.6.x available — https://github.com/BaumerCrypto/digidollar-oracle-tools` (v2.6.0)
+- **Footer** stamps the monitor version and your oracle identity on every card (e.g. `Oracle Monitor v2.11.4 — digibyte-maxi (ID 17)`). When an update is available, the footer gains a second line: `⬆️ vX.Y.Z available — https://github.com/BaumerCrypto/digidollar-oracle-tools` (v2.6.0)
 
 State files in `~/.oracle-monitor/` prevent the same alert firing every 5 minutes, you get notified once when something breaks and once again when it recovers. Quorum tracking uses a single `quorum_state` file that stores the current band and timestamp, with cooldown and hysteresis to prevent alert flapping during network volatility.
 
-All timestamps inside alerts are in UTC for unambiguous reading across timezones. Discord's footer time auto-converts to each viewer's local time; email footers include an explicit local-time `Time:` line.
+All timestamps inside alerts are in UTC for unambiguous reading across timezones. Discord's footer time auto-converts to each viewer's local time; email footers include an explicit `Time:` line in UTC.
 
 ### Discord alert examples
 
@@ -511,7 +518,7 @@ All timestamps inside alerts are in UTC for unambiguous reading across timezones
 
 This is the day-to-day view, and it is the argument for `NETWORK_LABEL`: two daemons on one box, two cards in one channel, and no ambiguity about which fired. The testnet instance carries a `NETWORK_EMOJI` so it announces itself at a glance, while mainnet is deliberately left unmarked so production cards look exactly as they always have (v2.9.0, #41).
 
-Beyond the title the cards diverge exactly where they should: `digibyted-mainnet.service` versus `digibyted.service`, mainnet block height versus testnet, quorum counts from two different rosters, and two entirely separate DigiDollar economies. That last one is the clearest tell, `$319,256.81 DD minted (236% collateralized)` on mainnet against `$19,940.77 DD minted (387% collateralized)` on testnet. Same box, same monitor, same five-minute cron, and every number that should differ does. Both footers stamp `v2.11.2`.
+Beyond the title the cards diverge exactly where they should: `digibyted-mainnet.service` versus `digibyted.service`, mainnet block height versus testnet, quorum counts from two different rosters, and two entirely separate DigiDollar economies. That last one is the clearest tell, `$321,011.76 DD minted (165% collateralized)` on mainnet against `$31,040.77 DD minted (255% collateralized)` on testnet. Same box, same monitor, same five-minute cron, and every number that should differ does. The Node lines differ too, `digibyted-mainnet` versus `digibyted`, because each config names its own process in `DAEMON_PROCESS` (v2.11.4). Both footers stamp `v2.11.4`.
 
 **Quorum state transition alerts, red/yellow/green as oracle count changes:**
 
@@ -699,6 +706,8 @@ Clean up old logs or unused chain data in:
 **Testnet26 dual-instance Low Disk alert, escalation and recovery pair with `NETWORK_LABEL` prefix and `DATADIR` path call-out:**
 
 ![Discord Low Disk alert pair with datadir call-out](Discord_alert-LowDisk-Datadir.jpg)
+
+_From a staged test: a test config set `MIN_DISK_GB` above the free space on the disk, then back to 5._
 
 Same disk, same numbers, but each card tells you which daemon fired (`NETWORK_LABEL`, v2.5.3) and exactly which directory to prune (`DATADIR`, v2.5.5). Both v2.5.5 disk enhancements were suggested by Aussie Epic. Mainnet chain data lives at the datadir top level; testnet data lives in a subdirectory named for the current testnet reset (`testnet26`, `testnet27`, ...), bump your testnet `DATADIR` when the testnet resets.
 
