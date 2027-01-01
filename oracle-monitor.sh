@@ -1,14 +1,14 @@
 #!/bin/bash
 ###############################################################################
 # oracle-monitor.sh — DGB Oracle Health Monitor with Discord + Email Alerts
-# Version: 2.11.3
+# Version: 2.11.4
 #
 # Monitors oracle node health and sends Discord webhook and email
 # notifications when issues are detected. Designed for cron job execution.
 #
 # Author & Oracle: digibyte-maxi (ID 17) — VPS | @BaumerCrypto2.0 | https://x.com/BaumerCrypto2_0 - July 2026
 # SPDX-License-Identifier: MIT
-readonly SCRIPT_VERSION="2.11.3"
+readonly SCRIPT_VERSION="2.11.4"
 #
 # SETUP:
 #   1. Copy this script to your VPS: ~/oracle-monitor.sh
@@ -36,6 +36,33 @@ readonly SCRIPT_VERSION="2.11.3"
 #   0 */12 = every 12 hours for a full status summary (always sends)
 #
 # CHANGELOG:
+#   v2.11.4 — An alert when the node is running but not answering.
+#          On 2026-12-30 my VPS host force-restarted the box and my mainnet
+#          daemon took 15 minutes to load. The oracle was dark the whole
+#          time and this monitor said nothing. Two causes:
+#          (1) When every RPC failed, check_digidollar_active could not
+#          read the deployment and reported it as not active, so the
+#          oracle, price and quorum checks took their pre-activation path
+#          ("standby") and stayed quiet. A daemon stuck loading, or one
+#          that never came back, looked the same as one waiting for BIP9.
+#          Check 1 now has a second half, check_rpc: is the node answering?
+#          After RPC_FAIL_PASSES failed 5-minute passes in a row (default
+#          3) one red "Node Not Answering" card goes out with the error
+#          digibyte-cli gave, and one green card when it answers again. A
+#          normal restart (7 to 8 minutes on my box in December 2026)
+#          stays under 3 passes. 0 turns the alert off. While the node is
+#          not answering, the checks that need RPC are skipped instead of
+#          printing "standby"; disk, debug.log, memory, swap and NTP run.
+#          (2) On a box running two daemons, auto-detect looks for a
+#          process named digibyted and is satisfied by EITHER node, so
+#          the mainnet instance reported my testnet daemon as its own and
+#          could not see mainnet die. check_rpc now catches that case with
+#          no config change. For an immediate Node Down card, set
+#          DAEMON_PROCESS to that instance's own binary name. Linux keeps
+#          only the first 15 characters of a process name, so the full
+#          name (digibyted-mainnet) never matched; it is now cut to 15
+#          before the lookup and either form works. The Node Down card
+#          names the process it looked for.
 #   v2.11.3 — The outbound peer alert fires only when an old version is
 #          actually there. Check 14 compared the number of current
 #          outbound peers with PEER_MIN_COMPAT_OUT (default 4) and nothing
@@ -665,6 +692,12 @@ PEER_VERSION_DETAIL="yes"
 # shown oldest to newest. 0 = show every version.
 PEER_VERSION_MAX=6
 
+# Node answering (v2.11.4). The daemon process can be up while RPC is not:
+# still loading after a restart, hung, or the process found belongs to the
+# other node on a two-daemon box. After this many failed 5-minute passes in
+# a row, one red card. A normal restart stays under 3. 0 = never alert.
+RPC_FAIL_PASSES=3
+
 # Optional glyph placed in front of NETWORK_LABEL on every alert title,
 # email subject, and health summary header (v2.9.0, #41). Empty by default,
 # so nothing changes for anyone who doesn't set it. Dual-instance operators
@@ -849,6 +882,9 @@ DRY_RUN=false
 # Runtime flag — set by send_summary (v2.11.0). The peer census debounce
 # advances only on the 5-minute pass; summaries and dry-runs read it.
 SUMMARY_MODE=false
+
+# Runtime flag — set by check_rpc (v2.11.4).
+RPC_OK=true
 
 # ============================================================================
 # UPDATE CHECK (v2.6.0)
@@ -1212,7 +1248,9 @@ check_daemon() {
 
     if [ -n "${DAEMON_PROCESS:-}" ]; then
         # Explicit override from config
-        if pgrep -x "$DAEMON_PROCESS" > /dev/null 2>&1; then
+        # v2.11.4: Linux keeps 15 characters of a process name, so a longer
+        # value (digibyted-mainnet) could never match. Cut it here.
+        if pgrep -x "${DAEMON_PROCESS:0:15}" > /dev/null 2>&1; then
             DETECTED_DAEMON="$DAEMON_PROCESS"
         fi
     else
@@ -1231,6 +1269,15 @@ check_daemon() {
         fi
         DETAILS+="✅ Node: $DETECTED_DAEMON running\n"
     else
+        if [ -n "${DAEMON_PROCESS:-}" ]; then
+            # v2.11.4: name the process that was looked for
+            if should_alert "daemon_down"; then
+                alert_red "🔴 Node Down" "$DAEMON_PROCESS is not running! Check: \`sudo systemctl status ${SERVICE_NAME:-digibyted.service}\`."
+            fi
+            DETAILS+="🔴 Node: NOT RUNNING (checked $DAEMON_PROCESS)\n"
+            ISSUES=$((ISSUES + 1))
+            return 1  # skip remaining checks
+        fi
         if should_alert "daemon_down"; then
             alert_red "🔴 Node Down" "Neither digibyted nor digibyte-qt is running! For headless: \`sudo systemctl status ${SERVICE_NAME:-digibyted.service}\`. For Qt: launch the wallet."
         fi
@@ -1239,6 +1286,81 @@ check_daemon() {
         return 1  # skip remaining checks
     fi
     return 0
+}
+
+# --- Check 1, second half: is the node answering RPC? (v2.11.4) ---
+# A daemon process proves very little. It can sit in "Loading block index"
+# for minutes after a restart, it can hang, and on a box running two nodes
+# the process check_daemon found may belong to the other one. In all three
+# every RPC fails, and before v2.11.4 that was read as "DigiDollar not
+# active yet": the oracle, price and quorum checks went to standby and
+# nothing alerted.
+#
+# Sets RPC_OK and returns 1 when the node does not answer, so the callers
+# skip the checks that need RPC. Costs no extra RPC on a healthy node:
+# check_digidollar_active has already had an answer. Only when it had none
+# is getblockcount tried, which every daemon has, so an older daemon
+# without the DigiDollar RPCs still counts as answering.
+#
+# Only the 5-minute pass counts failures, posts cards and touches state.
+# Summaries, dry-runs and watch mode read it.
+check_rpc() {
+    local streak_file="$STATE_DIR/rpc_fail_streak"
+    local passes="${RPC_FAIL_PASSES:-3}"
+    [[ "$passes" =~ ^[0-9]+$ ]] || passes=3
+    local own_pass=false
+    if [ "$SUMMARY_MODE" != true ] && [ "$DRY_RUN" != true ]; then own_pass=true; fi
+
+    RPC_OK=true
+    local out="" err=""
+    if [ -z "${DD_DEPLOY_INFO:-}" ]; then
+        # A warning on stderr beside a good answer is still an answer, so
+        # look for a line that is only a number.
+        out=$($CLI -rpcclienttimeout=60 getblockcount 2>&1)
+        if ! printf '%s\n' "$out" | grep -qE '^[0-9]+$'; then RPC_OK=false; fi
+    fi
+
+    if [ "$RPC_OK" = true ]; then
+        if [ "$own_pass" = true ]; then
+            rm -f "$streak_file"
+            if clear_alert "rpc_down"; then
+                alert_green "✅ Node Answering Again" "$DETECTED_DAEMON is answering RPC again."
+            fi
+        fi
+        return 0
+    fi
+
+    # digibyte-cli prints "error code: -28 / error message: / <text>" for an
+    # RPC error and one "error: ..." line when it cannot connect. Keep the
+    # useful line, reduced to printable ASCII and a sane length.
+    err=$(printf '%s\n' "$out" | awk '
+        /^error message:/ { want = 1; next }
+        NF && want { print; found = 1; exit }
+        NF && first == "" { first = $0 }
+        END { if (!found) print first }' | LC_ALL=C tr -cd '[:print:]' | cut -c1-160)
+    [ -n "$err" ] || err="no output from digibyte-cli"
+
+    local k
+    k=$(cat "$streak_file" 2>/dev/null)
+    [[ "$k" =~ ^[0-9]+$ ]] || k=0
+    if [ "$own_pass" = true ]; then
+        k=$((k + 1))
+        echo "$k" > "$streak_file"
+        if [ "$passes" -gt 0 ] && [ "$k" -ge "$passes" ] && should_alert "rpc_down"; then
+            local span="for $k checks in a row"
+            if [ "$k" -eq 1 ]; then span="on this check"; fi
+            alert_red "🔴 Node Not Answering" "$DETECTED_DAEMON is running but has not answered RPC ${span}, so this oracle may not be signing."$'\n'"Last error: ${err}"$'\n'"A long load after a restart clears by itself. Otherwise check the end of ${DATADIR%/}/debug.log."$'\n'"If this machine runs two nodes, the process found may be the other one: check this node's own service, and set DAEMON_PROCESS."
+        fi
+    fi
+
+    if [ -f "$STATE_DIR/rpc_down" ]; then
+        DETAILS+="🔴 RPC: node not answering, oracle status unknown (${err})\n"
+        ISSUES=$((ISSUES + 1))
+    else
+        DETAILS+="⚠️  RPC: node not answering, oracle status unknown (${err})\n"
+        WARNINGS=$((WARNINGS + 1))
+    fi
+    return 1
 }
 
 # --- Check 2: Is the oracle running and signing? ---
@@ -2402,6 +2524,9 @@ check_services() {
             ;;
     esac
 
+    # v2.11.4: the RPC line already says so, and "standby" would be wrong.
+    if [ "${RPC_OK:-true}" != true ]; then return; fi
+
     oracle_status=$($CLI $WALLET_FLAG listoracle 2>/dev/null | jq -r ".running // \"unknown\"" 2>/dev/null)
 
     if [ "$DD_ACTIVE" = "false" ]; then
@@ -2763,21 +2888,23 @@ send_summary() {
     SUMMARY_MODE=true         # v2.11.0: census debounce is read-only here
     check_digidollar_active   # v2.5: must run before oracle-dependent checks
     check_daemon || return
-    check_oracle
-    check_chain
-    check_peers
-    check_peer_versions       # v2.11.0: Check 14 — peer version census (card v2.11.1)
-    check_price
-    check_dd_economy          # v2.9.0: #40 — summary only, never run_checks()
+    if check_rpc; then        # v2.11.4: skip what needs RPC when there is none
+        check_oracle
+        check_chain
+        check_peers
+        check_peer_versions   # v2.11.0: Check 14 — peer version census (card v2.11.1)
+        check_price
+        check_dd_economy      # v2.9.0: #40 — summary only, never run_checks()
+    fi
     check_disk
     check_debuglog            # v2.7.0: Check 13 — debug.log watchdog
     rotate_debuglog           # v2.7.0: safe auto-rotation (default ON)
     check_memory
     check_swap                # v2.4
     check_services
-    check_version
+    if [ "$RPC_OK" = true ]; then check_version; fi
     check_ntp
-    check_quorum
+    if [ "$RPC_OK" = true ]; then check_quorum; fi
 
     local color=65280  # green
     local status="✅ All Systems Healthy"
@@ -2851,7 +2978,9 @@ send_summary() {
 # to "false" if the RPC fails or DigiDollar is not yet deployed.
 check_digidollar_active() {
     local deploy_info
-    deploy_info=$($CLI getdigidollardeploymentinfo 2>/dev/null)
+    # v2.11.4: 60 s limit. digibyte-cli waits 15 minutes by default, so a
+    # hung daemon would hold this pass and delay Node Not Answering.
+    deploy_info=$($CLI -rpcclienttimeout=60 getdigidollardeploymentinfo 2>/dev/null)
     # v2.11.2: kept for the DD economy line, which needs the MuSig2 round
     # state and must read it BEFORE getdigidollarstats (see dd_epoch_wait).
     DD_DEPLOY_INFO="$deploy_info"
@@ -2890,19 +3019,23 @@ check_digidollar_active() {
 
 run_checks() {
     check_digidollar_active   # v2.5: must run before oracle-dependent checks
-    check_daemon || return
-    check_oracle
-    check_chain
-    check_peers
-    check_peer_versions       # v2.11.0: Check 14 — alert + debounce owner
-    maybe_check_price         # v2.7.0: PRICE_CHECK_EVERY gate around Check 5
+    # v2.11.4: a dead process has its own card, so its passes don't count
+    # toward Node Not Answering when the daemon comes back and loads.
+    check_daemon || { rm -f "$STATE_DIR/rpc_fail_streak"; return; }
+    if check_rpc; then        # v2.11.4: skip what needs RPC when there is none
+        check_oracle
+        check_chain
+        check_peers
+        check_peer_versions   # v2.11.0: Check 14 — alert + debounce owner
+        maybe_check_price     # v2.7.0: PRICE_CHECK_EVERY gate around Check 5
+    fi
     check_disk
     check_debuglog            # v2.7.0: Check 13 — debug.log watchdog
     rotate_debuglog           # v2.7.0: safe auto-rotation (default ON)
     check_memory
     check_swap                # v2.4
     check_ntp
-    check_quorum
+    if [ "$RPC_OK" = true ]; then check_quorum; fi
 }
 
 # ============================================================================

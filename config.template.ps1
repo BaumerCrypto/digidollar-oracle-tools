@@ -127,6 +127,12 @@ $WALLET_FLAG = "-rpcwallet=oracle"
 #   $DAEMON_PROCESS = "digibyted"     # headless daemon
 #   $DAEMON_PROCESS = "digibyte-qt"   # Qt wallet
 #
+# Running two nodes on this PC (v2.11.4-win.1)? Auto-detect is satisfied by
+# EITHER process, so set this in each config to that node's own process
+# name without .exe, e.g. "digibyted-mainnet" if the mainnet copy is named
+# digibyted-mainnet.exe. Two copies with the same file name cannot be told
+# apart this way; the $RPC_FAIL_PASSES alert below covers them.
+#
 # For Qt-wallet operators: leave empty — auto-detect will find it. The
 # Windows Service check (Check #8) automatically skips with an INFO line
 # when the Qt wallet is the detected daemon, since Qt usually runs
@@ -236,6 +242,14 @@ $DEBUG_LOG_KEEP   = 1
 # log volume, up to 10 extra minutes' stale-price latency). 1 = every
 # pass (pre-2.7.0 behavior). Summaries always check.
 $PRICE_CHECK_EVERY = 1
+
+# ---- Node Not Answering (v2.11.4-win.1+) ----
+# A node process can be up while RPC is not: still loading after a restart,
+# hung, or the process found belongs to the other node on a two-node
+# machine. After this many failed 5-minute passes in a row, one red card,
+# and one green card when it answers again. 3 passes is 10 to 15 minutes. If
+# your node normally takes longer than that to load, raise it. 0 = never.
+$RPC_FAIL_PASSES = 3
 
 # ---- Alert Thresholds ----
 $MIN_PEERS           = 3     # Minimum peer count before alerting

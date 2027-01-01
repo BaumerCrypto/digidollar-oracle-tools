@@ -13,8 +13,8 @@ authors:
 repository-code: "https://github.com/BaumerCrypto/digidollar-oracle-tools"
 url: "https://github.com/BaumerCrypto/digidollar-oracle-tools"
 license: MIT
-version: "2.11.3"
-date-released: "2026-12-06"
+version: "2.11.4"
+date-released: "2027-01-01"
 keywords:
   - digibyte
   - digidollar

@@ -1,7 +1,7 @@
 ﻿#Requires -Version 5.1
 ###############################################################################
 # oracle-monitor.ps1 — DGB Oracle Health Monitor with Discord + Email Alerts (Windows)
-# Version: 2.11.3-win.1
+# Version: 2.11.4-win.1
 #
 # Windows PowerShell port of my oracle-monitor.sh (Linux). Same checks,
 # same quorum state machine, same anti-flap logic, same DigiDollar BIP9
@@ -51,6 +51,17 @@
 #   -Config /path  Use alternate config file (enables dual-instance monitoring)
 #
 # CHANGELOG:
+#   v2.11.4-win.1 — Parity with Linux v2.11.4: an alert when the node is
+#          running but not answering. Check 1 gains Check-Rpc. After
+#          $RPC_FAIL_PASSES failed scheduled passes in a row (default 3, 0 =
+#          never) one red "Node Not Answering" card goes out, and one green
+#          card when it answers again. Until now a node that could not
+#          answer RPC was read as "DigiDollar not active yet", so the
+#          oracle, price and quorum checks went to standby and nothing
+#          alerted. It also covers two nodes on one PC, where auto-detect is
+#          satisfied by either process. The Node Down card names
+#          $DAEMON_PROCESS when it is set. The card does not quote the CLI
+#          error here: Invoke-DGBCli drops stderr on purpose (PS 5.1).
 #   v2.11.3-win.1 — Parity with Linux v2.11.3: the outbound peer alert
 #          fires only when at least one counted outbound peer is not
 #          current. The threshold is capped at the outbound total, so a
@@ -478,7 +489,7 @@ param(
     [string]$Config = ""
 )
 
-$SCRIPT_VERSION = "2.11.3-win.1"
+$SCRIPT_VERSION = "2.11.4-win.1"
 
 # v2.5.4-win.1: reject combined action flags (parity with the bash ports,
 # which error on e.g. --dry-run --summary; previously one silently won).
@@ -624,6 +635,12 @@ $PEER_VERSION_DETAIL = "yes"
 # versions are the ones with the most peers, ties go to the newer version,
 # shown oldest to newest. 0 = show every version.
 $PEER_VERSION_MAX = 6
+
+# Node answering (v2.11.4-win.1). The node process can be up while RPC is
+# not: still loading after a restart, hung, or the process found belongs to
+# the other node on a two-node PC. After this many failed scheduled passes
+# in a row, one red card. A normal restart stays under 3. 0 = never alert.
+$RPC_FAIL_PASSES = 3
 
 # Drive letter to watch for free disk space (where your DigiByte datadir
 # lives — datadir default is %APPDATA%\DigiByte on drive C).
@@ -794,6 +811,10 @@ $script:DRY_RUN = [bool]$DryRun
 # debounce advances only on the scheduled pass; summaries, -DryRun and
 # -Watch read it.
 $script:SUMMARY_MODE = $false
+
+# Runtime flags (v2.11.4-win.1): set by Check-Rpc and Check-DigidollarActive.
+$script:RpcOk = $true
+$script:DdRpcAnswered = $false
 
 # ============================================================================
 # UPDATE CHECK (v2.6.0-win.1)
@@ -1242,12 +1263,86 @@ function Check-Daemon {
         $script:Details.Add("✅ Node: $($script:DetectedDaemon) running")
         return $true
     } else {
+        if (-not [string]::IsNullOrEmpty($DAEMON_PROCESS)) {
+            # v2.11.4-win.1: name the process that was looked for
+            if (Test-ShouldAlert "daemon_down") {
+                Alert-Red "🔴 Node Down" "$DAEMON_PROCESS is not running! For headless: restart your service or launch the daemon. For Qt: launch the DigiByte wallet."
+            }
+            $script:Details.Add("🔴 Node: NOT RUNNING (checked $DAEMON_PROCESS)")
+            $script:Issues++
+            return $false  # skip remaining checks
+        }
         if (Test-ShouldAlert "daemon_down") {
             Alert-Red "🔴 Node Down" "Neither digibyted nor digibyte-qt is running! For headless: restart your service or launch digibyted.exe. For Qt: launch the DigiByte wallet."
         }
         $script:Details.Add("🔴 Node: NOT RUNNING (checked digibyted, digibyte-qt)")
         $script:Issues++
         return $false  # skip remaining checks
+    }
+}
+
+# --- Check 1, second half: is the node answering RPC? (v2.11.4-win.1) ---
+# Mirrors check_rpc on Linux. A node process proves very little: it can sit
+# in "Loading block index" for minutes, it can hang, and on a PC running two
+# nodes the process Check-Daemon found may belong to the other one. In all
+# three every RPC fails, and before v2.11.4-win.1 that was read as
+# "DigiDollar not active yet", so nothing alerted.
+# Sets $script:RpcOk and returns nothing: an alert may write to the output
+# stream, which would make a return value unreliable.
+# No extra RPC on a healthy node: Check-DigidollarActive already had an
+# answer. Only the scheduled pass counts failures, posts cards and touches
+# state; summaries, dry-runs and watch mode read it.
+function Check-Rpc {
+    $streakFile = Join-Path $STATE_DIR "rpc_fail_streak"
+    $latchFile  = Join-Path $STATE_DIR "rpc_down"
+    $passes = 3
+    if ("$RPC_FAIL_PASSES" -match '^[0-9]+$') { $passes = [int]"$RPC_FAIL_PASSES" }
+    $ownPass = ((-not $script:SUMMARY_MODE) -and (-not $script:DRY_RUN))
+
+    $script:RpcOk = $true
+    if (-not $script:DdRpcAnswered) {
+        $count = Invoke-DGBCli -RpcArgs @("-rpcclienttimeout=60", "getblockcount")
+        if ("$count".Trim() -notmatch '^[0-9]+$') { $script:RpcOk = $false }
+    }
+
+    if ($script:RpcOk) {
+        if ($ownPass) {
+            if (Test-Path $streakFile) { Remove-Item $streakFile -Force }
+            if (Clear-AlertState "rpc_down") {
+                Alert-Green "✅ Node Answering Again" "$($script:DetectedDaemon) is answering RPC again."
+            }
+        }
+        return
+    }
+
+    $k = 0
+    if (Test-Path $streakFile) {
+        $prev = "$(Get-Content $streakFile -TotalCount 1)".Trim()
+        if ($prev -match '^[0-9]+$') { $k = [int]$prev }
+    }
+    if ($ownPass) {
+        $k++
+        Set-Content -Path $streakFile -Value "$k"
+        if (($passes -gt 0) -and ($k -ge $passes)) {
+            if (Test-ShouldAlert "rpc_down") {
+                $span = "for $k checks in a row"
+                if ($k -eq 1) { $span = "on this check" }
+                $msg = @(
+                    "$($script:DetectedDaemon) is running but has not answered RPC $span, so this oracle may not be signing.",
+                    "A long load after a restart clears by itself. Otherwise check the end of debug.log in your datadir.",
+                    "If this PC runs two nodes, the process found may be the other one: check this node's own service, and set `$DAEMON_PROCESS."
+                ) -join "`n"
+                Alert-Red "🔴 Node Not Answering" $msg
+            }
+        }
+    }
+
+    if (Test-Path $latchFile) {
+        $script:Details.Add("🔴 RPC: node not answering, oracle status unknown")
+        $script:Issues++
+    } else {
+        $script:Details.Add("⚠️  RPC: node not answering, oracle status unknown")
+        $script:Warnings++
     }
 }
 
@@ -2524,6 +2619,9 @@ function Check-Services {
         }
     }
 
+    # v2.11.4-win.1: the RPC line already says so, and "standby" would be wrong.
+    if ($script:RpcOk -eq $false) { return }
+
     if ($script:DdActive -eq $false) {
         $script:Details.Add("🔵 Oracle process: standby (DigiDollar deployment: $($script:DdStatus))")
         return
@@ -2984,21 +3082,24 @@ function Send-Summary {
     $script:SUMMARY_MODE = $true   # v2.11.0-win.1: census debounce is read-only here
     Check-DigidollarActive   # v2.5: must run before oracle-dependent checks
     if (-not (Check-Daemon)) { return }
-    Check-Oracle
-    Check-Chain
-    Check-Peers
-    Check-PeerVersions       # v2.11.0-win.1: Check 14 — peer version census
-    Check-Price
-    Check-DDEconomy          # v2.9.0-win.1: #40 — summary only, never Invoke-Checks
+    Check-Rpc                # v2.11.4-win.1: is the node answering at all?
+    if ($script:RpcOk) {     # skip what needs RPC when it is not
+        Check-Oracle
+        Check-Chain
+        Check-Peers
+        Check-PeerVersions   # v2.11.0-win.1: Check 14 — peer version census
+        Check-Price
+        Check-DDEconomy      # v2.9.0-win.1: #40 — summary only, never Invoke-Checks
+    }
     Check-Disk
     Check-Debuglog           # v2.7.0: Check 13 — debug.log watchdog
     Rotate-Debuglog          # v2.7.0: safe auto-rotation (default ON)
     Check-Memory
     Check-Swap               # v2.4
     Check-Services
-    Check-Version
+    if ($script:RpcOk) { Check-Version }
     Check-Ntp
-    Check-Quorum
+    if ($script:RpcOk) { Check-Quorum }
 
     $color  = 65280  # green
     $status = "✅ All Systems Healthy"
@@ -3081,7 +3182,10 @@ function Send-Summary {
 # $DdActive defaults to $false if the RPC fails or DigiDollar isn't
 # yet deployed.
 function Check-DigidollarActive {
-    $raw = Invoke-DGBCli -RpcArgs @("getdigidollardeploymentinfo")
+    # v2.11.4-win.1: 60 s limit. digibyte-cli waits 15 minutes by default, so
+    # a hung node would hold this pass and delay Node Not Answering.
+    $raw = Invoke-DGBCli -RpcArgs @("-rpcclienttimeout=60", "getdigidollardeploymentinfo")
+    $script:DdRpcAnswered = (-not [string]::IsNullOrEmpty($raw))   # v2.11.4-win.1: read by Check-Rpc
 
     if ([string]::IsNullOrEmpty($raw)) {
         $script:DdStatus = "unknown"
@@ -3124,19 +3228,28 @@ function Check-DigidollarActive {
 
 function Invoke-Checks {
     Check-DigidollarActive   # v2.5: must run before oracle-dependent checks
-    if (-not (Check-Daemon)) { return }
-    Check-Oracle
-    Check-Chain
-    Check-Peers
-    Check-PeerVersions       # v2.11.0-win.1: Check 14 — alert + debounce owner
-    Invoke-MaybeCheckPrice   # v2.7.0: PRICE_CHECK_EVERY gate around Check 5
+    if (-not (Check-Daemon)) {
+        # v2.11.4-win.1: a dead process has its own card, so its passes don't
+        # count toward Node Not Answering when the node comes back and loads.
+        $rpcStreak = Join-Path $STATE_DIR "rpc_fail_streak"
+        if (Test-Path $rpcStreak) { Remove-Item $rpcStreak -Force }
+        return
+    }
+    Check-Rpc                # v2.11.4-win.1: is the node answering at all?
+    if ($script:RpcOk) {     # skip what needs RPC when it is not
+        Check-Oracle
+        Check-Chain
+        Check-Peers
+        Check-PeerVersions   # v2.11.0-win.1: Check 14 — alert + debounce owner
+        Invoke-MaybeCheckPrice   # v2.7.0: PRICE_CHECK_EVERY gate around Check 5
+    }
     Check-Disk
     Check-Debuglog           # v2.7.0: Check 13 — debug.log watchdog
     Rotate-Debuglog          # v2.7.0: safe auto-rotation (default ON)
     Check-Memory
     Check-Swap               # v2.4
     Check-Ntp
-    Check-Quorum
+    if ($script:RpcOk) { Check-Quorum }
 }
 
 # ============================================================================

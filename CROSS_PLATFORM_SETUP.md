@@ -150,6 +150,8 @@ All three config files expose the same knobs with the same defaults: alert thres
 
 **v2.11.3 quiets the outbound peer alert on a thin pool, on every platform.** The alert now needs at least one outbound peer below the minimum: the threshold is capped at the number of outbound peers your node has, so a testnet node holding 3 of 3 current outbound peers stays ✅. No config change. `--dry-run` / `-DryRun` prints `(capped at N outbound)` beside the threshold when the cap applies. Details in the [README's v2.11.3 section](README.md#v2113-no-peer-version-alert-when-every-outbound-peer-is-current).
 
+**v2.11.4 alerts when the node is running but not answering, on every platform.** After `RPC_FAIL_PASSES=3` failed 5-minute passes in a row, one red `Node Not Answering` card goes out, and one green card when the node answers again. It covers a long load after a restart, a hung daemon, and a machine running two nodes where auto-detect found the other one. If you run two nodes, also set `DAEMON_PROCESS` in each config to that node's own binary name. The Linux and macOS cards quote the error from `digibyte-cli`; the Windows card does not. Details in the [README's v2.11.4 section](README.md#v2114-an-alert-when-the-node-is-running-but-not-answering).
+
 Switching any platform from testnet to mainnet is one config line: drop the `-testnet` argument (`$CLI_ARGS = @()` on Windows, `CLI="digibyte-cli"` on macOS/Linux). Set `NETWORK_LABEL` to match, and the new check will tell you if you miss a step.
 
 ## A note on parity and testing
