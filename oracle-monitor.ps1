@@ -1,7 +1,7 @@
 ﻿#Requires -Version 5.1
 ###############################################################################
 # oracle-monitor.ps1 — DGB Oracle Health Monitor with Discord + Email Alerts (Windows)
-# Version: 2.11.4-win.1
+# Version: 2.11.5-win.1
 #
 # Windows PowerShell port of my oracle-monitor.sh (Linux). Same checks,
 # same quorum state machine, same anti-flap logic, same DigiDollar BIP9
@@ -51,6 +51,16 @@
 #   -Config /path  Use alternate config file (enables dual-instance monitoring)
 #
 # CHANGELOG:
+#   v2.11.5-win.1 — Parity with Linux v2.11.5. (1) A Discord card that
+#          can't be delivered is kept in the outbox folder beside your
+#          config and sent by a later scheduled pass, oldest first, for up
+#          to 24 hours. Until now it was lost, and the alert still counted
+#          as sent. Alerts and the health summary now share one function,
+#          Send-DiscordPayload. -Test reports what Discord answered.
+#          (2) Oracle Not Running waits for $ORACLE_FAIL_PASSES failed
+#          scheduled passes in a row (default 2). The card shows the
+#          digibyte-cli exit code here, not its error text: Invoke-DGBCli
+#          drops stderr on purpose (PS 5.1).
 #   v2.11.4-win.1 — Parity with Linux v2.11.4: an alert when the node is
 #          running but not answering. Check 1 gains Check-Rpc. After
 #          $RPC_FAIL_PASSES failed scheduled passes in a row (default 3, 0 =
@@ -489,7 +499,7 @@ param(
     [string]$Config = ""
 )
 
-$SCRIPT_VERSION = "2.11.4-win.1"
+$SCRIPT_VERSION = "2.11.5-win.1"
 
 # v2.5.4-win.1: reject combined action flags (parity with the bash ports,
 # which error on e.g. --dry-run --summary; previously one silently won).
@@ -641,6 +651,11 @@ $PEER_VERSION_MAX = 6
 # the other node on a two-node PC. After this many failed scheduled passes
 # in a row, one red card. A normal restart stays under 3. 0 = never alert.
 $RPC_FAIL_PASSES = 3
+
+# Oracle Not Running (v2.11.5-win.1). The node answers but listoracle
+# fails. After this many failed scheduled passes in a row, one red card.
+# 1 = alert on the first miss (how it worked before). 0 = never alert.
+$ORACLE_FAIL_PASSES = 2
 
 # Drive letter to watch for free disk space (where your DigiByte datadir
 # lives — datadir default is %APPDATA%\DigiByte on drive C).
@@ -815,6 +830,9 @@ $script:SUMMARY_MODE = $false
 # Runtime flags (v2.11.4-win.1): set by Check-Rpc and Check-DigidollarActive.
 $script:RpcOk = $true
 $script:DdRpcAnswered = $false
+
+# Runtime flag (v2.11.5-win.1): set by Invoke-DGBCli, read by Check-Oracle.
+$script:CliExitCode = $null
 
 # ============================================================================
 # UPDATE CHECK (v2.6.0-win.1)
@@ -1021,11 +1039,13 @@ function Invoke-DGBCli {
     if ($UseWallet -and $WALLET_FLAG) { $allArgs += $WALLET_FLAG }
     $allArgs += $RpcArgs
 
+    $script:CliExitCode = $null   # v2.11.5-win.1: $null = it never ran
     try {
         $out = & $CLI_PATH @allArgs 2>$null
     } catch {
         return $null   # binary not found / not executable
     }
+    $script:CliExitCode = $LASTEXITCODE
     if ($LASTEXITCODE -ne 0) { return $null }
     if ($null -eq $out) { return $null }
     return (@($out) -join "`n")
@@ -1034,6 +1054,160 @@ function Invoke-DGBCli {
 # ============================================================================
 # NOTIFICATION FUNCTIONS — DISCORD + EMAIL
 # ============================================================================
+
+# ----------------------------------------------------------------------------
+# Discord delivery and the outbox (v2.11.5-win.1). Mirrors Linux.
+# Test-ShouldAlert marks an alert as sent before its card goes out, so a
+# card that Discord never got used to be lost for good. A card that can't be
+# delivered is now saved as a file in $STATE_DIR\outbox and sent by a later
+# scheduled pass.
+#   - One file per card. The name starts with the time it was written, so
+#     name order is time order. The file holds the card, never the webhook.
+#   - Only the scheduled 5-minute pass empties the outbox, as its very first
+#     step. A -Summary often starts in the same minute, and two runs
+#     emptying it at once could post a card twice.
+#   - If Discord takes a card but its answer never arrives, the card is sent
+#     again. A card shown twice is better than one never shown.
+# None of these may write to the output stream except where they return a
+# value: cards are sent from inside checks whose return value is consumed
+# (Check-Daemon), and a stray value there would turn $false into an array,
+# which counts as true.
+# ----------------------------------------------------------------------------
+$OUTBOX_DIR       = Join-Path $STATE_DIR "outbox"
+$OUTBOX_MAX_AGE   = 86400    # seconds a card is worth delivering (24 hours)
+$OUTBOX_MAX_CARDS = 50       # most cards kept, the oldest go first
+$OUTBOX_PER_PASS  = 10       # most tries in one pass, so a pass stays short
+
+$script:DiscordCode     = 0        # HTTP code of the last post, 0 = no answer
+$script:DiscordDown     = $false   # a post failed in this run, don't wait again
+$script:DiscordNoOutbox = $false   # -Test: report the result, never queue
+$script:OutboxSeq       = 0
+
+# POST one payload. Cards travel as UTF-8 bytes: PowerShell 5.1's
+# Invoke-RestMethod encodes string bodies as ISO-8859-1, which destroys the
+# emoji. Returns "sent", "retry" (no answer, rate limited, Discord trouble)
+# or "refused" (trying again won't help).
+function Invoke-DiscordSend {
+    param([byte[]]$Bytes)
+    $script:DiscordCode = 0
+    try {
+        Invoke-RestMethod -Uri $DISCORD_WEBHOOK -Method Post -TimeoutSec 15 `
+            -ContentType "application/json" -Body $Bytes | Out-Null
+        $script:DiscordCode = 200
+        return "sent"
+    } catch {
+        # A refusal carries the response, a dead connection or a timeout
+        # does not. Windows PowerShell 5.1 and PowerShell 7 throw different
+        # types here, and both have Response.StatusCode.
+        $ex = $_.Exception
+        if ($null -ne $ex.PSObject.Properties['Response'] -and $null -ne $ex.Response) {
+            $script:DiscordCode = [int]$ex.Response.StatusCode
+            try { $ex.Response.Close() } catch { }   # 5.1 only: free the connection
+        }
+    }
+    if ($script:DiscordCode -eq 0 -or $script:DiscordCode -eq 429 -or $script:DiscordCode -ge 500) { return "retry" }
+    return "refused"
+}
+
+# One line per card that was given up on: when, why, which card.
+function Write-DiscordLog {
+    param([string]$Reason, [byte[]]$Bytes)
+    $title = "unknown card"
+    try {
+        $card = [System.Text.Encoding]::UTF8.GetString($Bytes) | ConvertFrom-Json
+        if (-not [string]::IsNullOrEmpty("$($card.embeds[0].title)")) { $title = "$($card.embeds[0].title)" }
+    } catch { }
+    $log  = Join-Path $STATE_DIR "discord_errors.log"
+    $when = (Get-Date).ToUniversalTime().ToString("yyyy-MM-dd HH:mm:ss", [System.Globalization.CultureInfo]::InvariantCulture)
+    try {
+        Add-Content -Path $log -Encoding UTF8 -Value "$when UTC  not delivered ($Reason): $title"
+        $lines = @(Get-Content -Path $log -Encoding UTF8)
+        if ($lines.Count -gt 200) { Set-Content -Path $log -Encoding UTF8 -Value $lines[-100..-1] }
+    } catch { }
+}
+
+# The waiting cards, oldest first. Callers wrap the call in @( ).
+function Get-OutboxCards {
+    if (Test-Path $OUTBOX_DIR) {
+        Get-ChildItem -Path $OUTBOX_DIR -Filter "*.json" -ErrorAction SilentlyContinue | Sort-Object Name
+    }
+}
+
+function Save-OutboxCard {
+    param([byte[]]$Bytes)
+    try {
+        # FullName: the .NET calls below don't know PowerShell's current
+        # folder, so a relative -Config path would otherwise miss.
+        $dir = (New-Item -ItemType Directory -Force -Path $OUTBOX_DIR -ErrorAction Stop).FullName
+        $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+        do {
+            $script:OutboxSeq++
+            $file = Join-Path $dir ("{0}-{1}-{2:D3}" -f $now, $PID, $script:OutboxSeq)
+        } while (Test-Path "$file.json")
+        # WriteAllBytes, not Set-Content: PS 5.1's UTF8 adds a BOM. Written
+        # under another name first, so no pass ever reads half a card.
+        [System.IO.File]::WriteAllBytes("$file.tmp", $Bytes)
+        [System.IO.File]::Move("$file.tmp", "$file.json")
+    } catch {
+        Write-DiscordLog -Reason "could not write to the outbox" -Bytes $Bytes
+        return
+    }
+    $cards = @(Get-OutboxCards)
+    for ($i = 0; $i -lt ($cards.Count - $OUTBOX_MAX_CARDS); $i++) {
+        try {
+            Write-DiscordLog -Reason "outbox full" -Bytes ([System.IO.File]::ReadAllBytes($cards[$i].FullName))
+            Remove-Item $cards[$i].FullName -Force
+        } catch { }
+    }
+}
+
+# Deliver what is waiting, oldest first, and stop at the first failure.
+function Send-Outbox {
+    if ($script:DRY_RUN -or [string]::IsNullOrEmpty($DISCORD_WEBHOOK)) { return }
+    $now   = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    $tries = 0
+    foreach ($card in @(Get-OutboxCards)) {
+        try { $bytes = [System.IO.File]::ReadAllBytes($card.FullName) } catch { continue }
+        $written = [long]0
+        if (-not [long]::TryParse(($card.Name -split '-')[0], [ref]$written) -or ($now - $written) -gt $OUTBOX_MAX_AGE) {
+            Write-DiscordLog -Reason "older than 24 hours" -Bytes $bytes
+            Remove-Item $card.FullName -Force -ErrorAction SilentlyContinue
+            continue
+        }
+        if ($tries -ge $OUTBOX_PER_PASS) { return }
+        if ($tries -gt 0) { Start-Sleep -Seconds 1 }   # stay under the rate limit
+        $tries++
+        $result = Invoke-DiscordSend -Bytes $bytes
+        if ($result -eq "retry") {
+            $script:DiscordDown = $true
+            return
+        }
+        if ($result -eq "refused") { Write-DiscordLog -Reason "HTTP $($script:DiscordCode)" -Bytes $bytes }
+        Remove-Item $card.FullName -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# Post a card now, or queue it. An alert queues behind cards that are still
+# waiting, so a recovery can't arrive before its alert. The health summary
+# uses -Now: it stands alone and doesn't have to wait its turn. Writes
+# nothing to the output stream.
+function Send-DiscordPayload {
+    param([string]$Payload, [switch]$Now)
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes($Payload)
+    if (-not $script:DiscordNoOutbox) {
+        if ($script:DiscordDown -or (-not $Now -and @(Get-OutboxCards).Count -gt 0)) {
+            Save-OutboxCard -Bytes $bytes
+            return
+        }
+    }
+    $result = Invoke-DiscordSend -Bytes $bytes
+    if ($result -eq "retry") {
+        $script:DiscordDown = $true
+        if (-not $script:DiscordNoOutbox) { Save-OutboxCard -Bytes $bytes }
+    } elseif ($result -eq "refused" -and -not $script:DiscordNoOutbox) {
+        Write-DiscordLog -Reason "HTTP $($script:DiscordCode)" -Bytes $bytes
+    }
+}
 
 function Send-Discord {
     param(
@@ -1078,13 +1252,9 @@ function Send-Discord {
         )
     } | ConvertTo-Json -Depth 5
 
-    # Send as UTF-8 bytes. PowerShell 5.1's Invoke-RestMethod encodes string
-    # bodies as ISO-8859-1, which destroys the emoji — bytes go through raw.
-    $bytes = [System.Text.Encoding]::UTF8.GetBytes($payload)
-    try {
-        Invoke-RestMethod -Uri $DISCORD_WEBHOOK -Method Post `
-            -ContentType "application/json" -Body $bytes | Out-Null
-    } catch { }   # webhook hiccup must never kill the monitor run
+    # v2.11.5-win.1: delivers the card, or keeps it for a later pass. A
+    # webhook hiccup still never stops the monitor run.
+    Send-DiscordPayload -Payload $payload
 }
 
 # ----------------------------------------------------------------------------
@@ -1365,21 +1535,59 @@ function Format-Price {
     return [string]$Value
 }
 
+# v2.11.5-win.1: one missed answer is not an outage. The red card waits for
+# $ORACLE_FAIL_PASSES failed scheduled passes in a row. Only that pass
+# counts, posts and touches state (as in Check-Rpc): a -Summary often starts
+# in the same minute, and one bad moment would otherwise count twice.
 function Check-Oracle {
-    $raw = Invoke-DGBCli -RpcArgs @("listoracle") -UseWallet
+    $streakFile = Join-Path $STATE_DIR "oracle_fail_streak"
+    $latchFile  = Join-Path $STATE_DIR "oracle_down"
+    $passes = 2
+    if ("$ORACLE_FAIL_PASSES" -match '^[0-9]+$') { $passes = [int]"$ORACLE_FAIL_PASSES" }
+    $ownPass = ((-not $script:SUMMARY_MODE) -and (-not $script:DRY_RUN))
+
+    $raw = Invoke-DGBCli -RpcArgs @("-rpcclienttimeout=60", "listoracle") -UseWallet
 
     if ([string]::IsNullOrEmpty($raw)) {
         if ($script:DdActive -eq $false) {
+            if ($ownPass -and (Test-Path $streakFile)) { Remove-Item $streakFile -Force }
             $script:Details.Add("🔵 Oracle: standby (DigiDollar deployment: $($script:DdStatus))")
             return
         }
-        if (Test-ShouldAlert "oracle_down") {
-            Alert-Red "🔴 Oracle Not Running" "listoracle returned no data. Oracle may need to be restarted."
+        # digibyte-cli exits with the RPC error number (28 = still loading),
+        # and with 1 when it got no usable answer at all.
+        if ($null -eq $script:CliExitCode) { $err = "digibyte-cli did not run" }
+        elseif ($script:CliExitCode -eq 0) { $err = "no output from digibyte-cli" }
+        elseif ($script:CliExitCode -eq 1) { $err = "digibyte-cli exit code 1, usually no connection or no answer within 60 seconds" }
+        else { $err = "digibyte-cli exit code $($script:CliExitCode)" }
+
+        $k = 0
+        if (Test-Path $streakFile) {
+            $prev = "$(Get-Content $streakFile -TotalCount 1)".Trim()
+            if ($prev -match '^[0-9]+$') { $k = [int]$prev }
         }
-        $script:Details.Add("🔴 Oracle: not responding")
-        $script:Issues++
+        if ($ownPass) {
+            $k++
+            Set-Content -Path $streakFile -Value "$k"
+            if (($passes -gt 0) -and ($k -ge $passes)) {
+                if (Test-ShouldAlert "oracle_down") {
+                    $span = "for $k checks in a row"
+                    if ($k -eq 1) { $span = "on this check" }
+                    Alert-Red "🔴 Oracle Not Running" "The node is answering, but listoracle returned no data $span. Oracle may need to be restarted.`nLast error: $err"
+                }
+            }
+        }
+
+        if (Test-Path $latchFile) {
+            $script:Details.Add("🔴 Oracle: not responding ($err)")
+            $script:Issues++
+        } else {
+            $script:Details.Add("⚠️  Oracle: not responding ($err)")
+            $script:Warnings++
+        }
         return
     }
+    if ($ownPass -and (Test-Path $streakFile)) { Remove-Item $streakFile -Force }
 
     $info = $null
     try { $info = $raw | ConvertFrom-Json } catch { }
@@ -3162,11 +3370,7 @@ function Send-Summary {
         )
     } | ConvertTo-Json -Depth 5
 
-    $bytes = [System.Text.Encoding]::UTF8.GetBytes($payload)
-    try {
-        Invoke-RestMethod -Uri $DISCORD_WEBHOOK -Method Post `
-            -ContentType "application/json" -Body $bytes | Out-Null
-    } catch { }
+    Send-DiscordPayload -Payload $payload -Now
 }
 
 # ============================================================================
@@ -3227,12 +3431,16 @@ function Check-DigidollarActive {
 }
 
 function Invoke-Checks {
+    Send-Outbox              # v2.11.5-win.1: first, before anything can return early
     Check-DigidollarActive   # v2.5: must run before oracle-dependent checks
+    $oracleStreak = Join-Path $STATE_DIR "oracle_fail_streak"
     if (-not (Check-Daemon)) {
         # v2.11.4-win.1: a dead process has its own card, so its passes don't
         # count toward Node Not Answering when the node comes back and loads.
+        # v2.11.5-win.1: nor toward Oracle Not Running.
         $rpcStreak = Join-Path $STATE_DIR "rpc_fail_streak"
         if (Test-Path $rpcStreak) { Remove-Item $rpcStreak -Force }
+        if (Test-Path $oracleStreak) { Remove-Item $oracleStreak -Force }
         return
     }
     Check-Rpc                # v2.11.4-win.1: is the node answering at all?
@@ -3242,6 +3450,8 @@ function Invoke-Checks {
         Check-Peers
         Check-PeerVersions   # v2.11.0-win.1: Check 14 — alert + debounce owner
         Invoke-MaybeCheckPrice   # v2.7.0: PRICE_CHECK_EVERY gate around Check 5
+    } elseif (Test-Path $oracleStreak) {
+        Remove-Item $oracleStreak -Force   # v2.11.5-win.1: that outage has its own card
     }
     Check-Disk
     Check-Debuglog           # v2.7.0: Check 13 — debug.log watchdog
@@ -3265,10 +3475,25 @@ if ($Test) {
     }
     # v2.5.4-win.1: label lives in the title only (Send-Discord prefixes
     # $NETWORK_LABEL) — no more doubled label in the card.
+    # v2.11.5-win.1: say what Discord answered. A test card is never queued.
+    $script:DiscordNoOutbox = $true
     Alert-Blue "🔧 Test Alert" "Oracle monitor is configured and working! $(Get-Date)"
-    Write-Output "Check your Discord channel."
     if ($EMAIL_ENABLED -eq $true -or "$EMAIL_ENABLED" -eq "true") {
         Write-Output "(Email is enabled — a test email was sent too. To test email alone: .\oracle-monitor.ps1 -TestEmail)"
+    }
+    $code = $script:DiscordCode
+    if ($code -eq 200) {
+        Write-Output "✓ Discord accepted the test card. Check your channel."
+    } elseif ($code -eq 0) {
+        Write-Output "✗ No answer from Discord. Check the connection, and `$DISCORD_WEBHOOK in: $CONFIG_FILE"
+        exit 1
+    } elseif (@(401, 403, 404) -contains $code) {
+        Write-Output "✗ Discord refused the card (HTTP $code). The webhook was deleted or the URL is wrong."
+        Write-Output "  Set `$DISCORD_WEBHOOK in: $CONFIG_FILE"
+        exit 1
+    } else {
+        Write-Output "✗ Discord did not take the card (HTTP $code). Try again in a few minutes."
+        exit 1
     }
 } elseif ($TestEmail) {
     Write-Output "Testing email configuration..."

@@ -1,14 +1,14 @@
 #!/bin/bash
 ###############################################################################
 # oracle-monitor.sh — DGB Oracle Health Monitor with Discord + Email Alerts
-# Version: 2.11.4
+# Version: 2.11.5
 #
 # Monitors oracle node health and sends Discord webhook and email
 # notifications when issues are detected. Designed for cron job execution.
 #
 # Author & Oracle: digibyte-maxi (ID 17) — VPS | @BaumerCrypto2.0 | https://x.com/BaumerCrypto2_0 - July 2026
 # SPDX-License-Identifier: MIT
-readonly SCRIPT_VERSION="2.11.4"
+readonly SCRIPT_VERSION="2.11.5"
 #
 # SETUP:
 #   1. Copy this script to your VPS: ~/oracle-monitor.sh
@@ -36,6 +36,28 @@ readonly SCRIPT_VERSION="2.11.4"
 #   0 */12 = every 12 hours for a full status summary (always sends)
 #
 # CHANGELOG:
+#   v2.11.5 — No lost Discord cards, and no red card for one missed answer.
+#          (1) An alert was marked as sent before the card went out, and
+#          curl's result was thrown away. If Discord or my connection was
+#          down at that moment the red card was gone for good, and the next
+#          thing in the channel was a green "recovered" card for a problem
+#          nobody had heard about. discord_post now checks the answer. On
+#          no connection, HTTP 429 or HTTP 5xx the card is saved in
+#          STATE_DIR/outbox, and the next 5-minute passes send it, oldest
+#          first, for up to 24 hours. While a card waits, new alerts queue
+#          behind it, so a recovery never arrives before its alert. Any
+#          other refusal (a deleted webhook, for example) is written to
+#          STATE_DIR/discord_errors.log and not retried. The webhook URL is
+#          never written to either place. A post now gives up after 15
+#          seconds; it had no limit before. --test says what Discord
+#          answered instead of always asking you to check the channel.
+#          Email is a separate channel and is not queued.
+#          (2) One failed listoracle call sent a red "Oracle Not Running"
+#          card at once, even if the next pass was fine. It now takes
+#          ORACLE_FAIL_PASSES failed 5-minute passes in a row (default 2,
+#          1 = at once as before, 0 = never). The card quotes the error
+#          digibyte-cli gave, and the call gives up after 60 seconds
+#          instead of 15 minutes.
 #   v2.11.4 — An alert when the node is running but not answering.
 #          On 2026-12-30 my VPS host force-restarted the box and my mainnet
 #          daemon took 15 minutes to load. The oracle was dark the whole
@@ -698,6 +720,11 @@ PEER_VERSION_MAX=6
 # a row, one red card. A normal restart stays under 3. 0 = never alert.
 RPC_FAIL_PASSES=3
 
+# Oracle Not Running (v2.11.5). The node answers but listoracle fails.
+# After this many failed 5-minute passes in a row, one red card. 1 = alert
+# on the first miss (how it worked before v2.11.5). 0 = never alert.
+ORACLE_FAIL_PASSES=2
+
 # Optional glyph placed in front of NETWORK_LABEL on every alert title,
 # email subject, and health summary header (v2.9.0, #41). Empty by default,
 # so nothing changes for anyone who doesn't set it. Dual-instance operators
@@ -1046,11 +1073,133 @@ curl_cfg_quote() {
     printf '"%s"' "$out"
 }
 
-# POST a JSON payload to the Discord webhook. The payload (card text) stays
-# an argument; the webhook URL arrives on stdin.
+# ----------------------------------------------------------------------------
+# Discord delivery and the outbox (v2.11.5)
+# should_alert marks an alert as sent before its card goes out, so a card
+# that Discord never got used to be lost for good. A card that can't be
+# delivered is now saved as a file in STATE_DIR/outbox and sent by a later
+# 5-minute pass.
+#   - One file per card. The name starts with the time it was written, so
+#     name order is time order. The file holds the card, never the webhook.
+#   - Only the 5-minute pass empties the outbox, as its very first step. A
+#     --summary often starts in the same minute, and two runs emptying it
+#     at once could post a card twice.
+#   - If Discord takes a card but its answer never arrives, the card is
+#     sent again. A card shown twice is better than one never shown.
+# ----------------------------------------------------------------------------
+OUTBOX_MAX_AGE=86400      # seconds a card is worth delivering (24 hours)
+OUTBOX_MAX_CARDS=50       # most cards kept, the oldest go first
+OUTBOX_PER_PASS=10        # most tries in one pass, so a pass stays short
+
+DISCORD_CODE=""           # HTTP code of the last post, 000 = no answer
+DISCORD_DOWN=false        # a post failed in this run, so don't wait again
+DISCORD_NO_OUTBOX=false   # --test: report the result, never queue
+OUTBOX_SEQ=0
+
+# POST one JSON payload to the webhook. The payload (card text) stays an
+# argument; the webhook URL arrives on stdin. Returns 0 = delivered,
+# 1 = try again later (no answer, rate limited, Discord trouble),
+# 2 = refused, trying again won't help.
+discord_send() {
+    DISCORD_CODE=$(printf 'url = %s\n' "$(curl_cfg_quote "$DISCORD_WEBHOOK")" \
+        | curl -s -K - -o /dev/null -w '%{http_code}' --connect-timeout 5 --max-time 15 \
+            -H "Content-Type: application/json" -d "$1" 2>/dev/null)
+    case "$DISCORD_CODE" in
+        2??)            return 0 ;;
+        429|5??|000|"") return 1 ;;
+        *)              return 2 ;;
+    esac
+}
+
+# One line per card that was given up on: when, why, which card.
+discord_log() {
+    local reason="$1" title log="$STATE_DIR/discord_errors.log"
+    title=$(printf '%s' "$2" | jq -r '.embeds[0].title // "unknown card"' 2>/dev/null)
+    printf '%s  not delivered (%s): %s\n' "$(date -u '+%Y-%m-%d %H:%M:%S UTC')" \
+        "$reason" "${title:-unknown card}" >> "$log" 2>/dev/null
+    if [ "$(wc -l 2>/dev/null < "$log" || echo 0)" -gt 200 ]; then
+        tail -n 100 "$log" > "$log.tmp" 2>/dev/null && mv -f "$log.tmp" "$log"
+    fi
+}
+
+outbox_waiting() {
+    local f
+    for f in "$STATE_DIR/outbox"/*.json; do
+        if [ -e "$f" ]; then return 0; fi
+    done
+    return 1
+}
+
+outbox_save() {
+    local dir="$STATE_DIR/outbox" name cards extra i
+    if ! mkdir -p "$dir" 2>/dev/null; then
+        discord_log "could not create the outbox" "$1"
+        return
+    fi
+    chmod 700 "$dir" 2>/dev/null
+    while :; do
+        OUTBOX_SEQ=$((OUTBOX_SEQ + 1))
+        name=$(printf '%s-%s-%03d' "$(date +%s)" "$$" "$OUTBOX_SEQ")
+        if [ ! -e "$dir/$name.json" ]; then break; fi
+    done
+    # Written under another name first, so no pass ever reads half a card.
+    if ! { printf '%s' "$1" > "$dir/$name.tmp" && mv "$dir/$name.tmp" "$dir/$name.json"; } 2>/dev/null; then
+        rm -f "$dir/$name.tmp"
+        discord_log "could not write to the outbox" "$1"
+        return
+    fi
+    cards=("$dir"/*.json)
+    extra=$(( ${#cards[@]} - OUTBOX_MAX_CARDS ))
+    for (( i = 0; i < extra; i++ )); do
+        discord_log "outbox full" "$(cat "${cards[i]}" 2>/dev/null)"
+        rm -f "${cards[i]}"
+    done
+}
+
+# Deliver what is waiting, oldest first, and stop at the first failure.
+outbox_flush() {
+    if [ "$DRY_RUN" = true ] || [ -z "$DISCORD_WEBHOOK" ]; then return; fi
+    local f written now tries=0
+    now=$(date +%s)
+    for f in "$STATE_DIR/outbox"/*.json; do
+        if [ ! -e "$f" ]; then return; fi
+        written="${f##*/}"
+        written="${written%%-*}"
+        if ! [[ "$written" =~ ^[0-9]+$ ]] || [ $((now - written)) -gt "$OUTBOX_MAX_AGE" ]; then
+            discord_log "older than 24 hours" "$(cat "$f" 2>/dev/null)"
+            rm -f "$f"
+            continue
+        fi
+        if [ "$tries" -ge "$OUTBOX_PER_PASS" ]; then return; fi
+        if [ "$tries" -gt 0 ]; then sleep 1; fi     # stay under the rate limit
+        tries=$((tries + 1))
+        discord_send "$(cat "$f")"
+        case $? in
+            0) rm -f "$f" ;;
+            1) DISCORD_DOWN=true; return ;;
+            *) discord_log "HTTP $DISCORD_CODE" "$(cat "$f")"; rm -f "$f" ;;
+        esac
+    done
+}
+
+# Post a card now, or queue it. An alert queues behind cards that are still
+# waiting, so a recovery can't arrive before its alert. The health summary
+# passes "now": it stands alone and doesn't have to wait its turn.
 discord_post() {
-    printf 'url = %s\n' "$(curl_cfg_quote "$DISCORD_WEBHOOK")" \
-        | curl -s -K - -H "Content-Type: application/json" -d "$1" > /dev/null 2>&1
+    local payload="$1" when="${2:-}"
+    if [ "$DISCORD_NO_OUTBOX" != true ]; then
+        if [ "$DISCORD_DOWN" = true ] || { [ "$when" != now ] && outbox_waiting; }; then
+            outbox_save "$payload"
+            return
+        fi
+    fi
+    discord_send "$payload"
+    case $? in
+        0) return ;;
+        1) DISCORD_DOWN=true
+           if [ "$DISCORD_NO_OUTBOX" != true ]; then outbox_save "$payload"; fi ;;
+        *) if [ "$DISCORD_NO_OUTBOX" != true ]; then discord_log "HTTP $DISCORD_CODE" "$payload"; fi ;;
+    esac
 }
 
 send_discord() {
@@ -1288,6 +1437,18 @@ check_daemon() {
     return 0
 }
 
+# The useful line of what digibyte-cli printed when it failed (v2.11.5:
+# moved out of check_rpc, check_oracle uses it too). It prints "error code:
+# -28 / error message: / <text>" for an RPC error and one "error: ..." line
+# when it cannot connect. Reduced to printable ASCII and a sane length.
+cli_error_line() {
+    printf '%s\n' "$1" | awk '
+        /^error message:/ { want = 1; next }
+        NF && want { print; found = 1; exit }
+        NF && first == "" { first = $0 }
+        END { if (!found) print first }' | LC_ALL=C tr -cd '[:print:]' | cut -c1-160
+}
+
 # --- Check 1, second half: is the node answering RPC? (v2.11.4) ---
 # A daemon process proves very little. It can sit in "Loading block index"
 # for minutes after a restart, it can hang, and on a box running two nodes
@@ -1330,14 +1491,7 @@ check_rpc() {
         return 0
     fi
 
-    # digibyte-cli prints "error code: -28 / error message: / <text>" for an
-    # RPC error and one "error: ..." line when it cannot connect. Keep the
-    # useful line, reduced to printable ASCII and a sane length.
-    err=$(printf '%s\n' "$out" | awk '
-        /^error message:/ { want = 1; next }
-        NF && want { print; found = 1; exit }
-        NF && first == "" { first = $0 }
-        END { if (!found) print first }' | LC_ALL=C tr -cd '[:print:]' | cut -c1-160)
+    err=$(cli_error_line "$out")
     [ -n "$err" ] || err="no output from digibyte-cli"
 
     local k
@@ -1364,22 +1518,61 @@ check_rpc() {
 }
 
 # --- Check 2: Is the oracle running and signing? ---
+# v2.11.5: one missed answer is not an outage. The red card waits for
+# ORACLE_FAIL_PASSES failed 5-minute passes in a row. Only that pass counts,
+# posts and touches state (as in check_rpc): a --summary often starts in the
+# same minute, and one bad moment would otherwise count twice.
 check_oracle() {
-    local oracle_info
-    oracle_info=$($CLI $WALLET_FLAG listoracle 2>/dev/null)
+    local streak_file="$STATE_DIR/oracle_fail_streak"
+    local passes="${ORACLE_FAIL_PASSES:-2}"
+    [[ "$passes" =~ ^[0-9]+$ ]] || passes=2
+    local own_pass=false
+    if [ "$SUMMARY_MODE" != true ] && [ "$DRY_RUN" != true ]; then own_pass=true; fi
 
-    if [ $? -ne 0 ] || [ -z "$oracle_info" ]; then
+    # stderr goes to a file, so a warning beside a good answer can't end up
+    # in the JSON, and the card can say what went wrong.
+    local oracle_info rc errfile err=""
+    errfile=$(mktemp /tmp/oracle-cli-XXXXXX 2>/dev/null) || errfile=""
+    oracle_info=$($CLI -rpcclienttimeout=60 $WALLET_FLAG listoracle 2>"${errfile:-/dev/null}")
+    rc=$?
+    if [ -n "$errfile" ]; then
+        err=$(cat "$errfile" 2>/dev/null)
+        rm -f "$errfile"
+    fi
+
+    if [ "$rc" -ne 0 ] || [ -z "$oracle_info" ]; then
         if [ "$DD_ACTIVE" = "false" ]; then
+            if [ "$own_pass" = true ]; then rm -f "$streak_file"; fi
             DETAILS+="🔵 Oracle: standby (DigiDollar deployment: $DD_STATUS)\n"
             return
         fi
-        if should_alert "oracle_down"; then
-            alert_red "🔴 Oracle Not Running" "listoracle returned no data. Oracle may need to be restarted."
+        err=$(cli_error_line "$err")
+        err="${err#error: }"
+        [ -n "$err" ] || err="no output from digibyte-cli"
+
+        local k
+        k=$(cat "$streak_file" 2>/dev/null)
+        [[ "$k" =~ ^[0-9]+$ ]] || k=0
+        if [ "$own_pass" = true ]; then
+            k=$((k + 1))
+            echo "$k" > "$streak_file"
+            if [ "$passes" -gt 0 ] && [ "$k" -ge "$passes" ] && should_alert "oracle_down"; then
+                local span="for $k checks in a row"
+                if [ "$k" -eq 1 ]; then span="on this check"; fi
+                alert_red "🔴 Oracle Not Running" "The node is answering, but listoracle returned no data ${span}. Oracle may need to be restarted."$'\n'"Last error: ${err}"
+            fi
         fi
-        DETAILS+="🔴 Oracle: not responding\n"
-        ISSUES=$((ISSUES + 1))
+
+        if [ -f "$STATE_DIR/oracle_down" ]; then
+            DETAILS+="🔴 Oracle: not responding (${err})\n"
+            ISSUES=$((ISSUES + 1))
+        else
+            DETAILS+="⚠️  Oracle: not responding (${err})\n"
+            WARNINGS=$((WARNINGS + 1))
+        fi
         return
     fi
+    if [ "$own_pass" = true ]; then rm -f "$streak_file"; fi
 
     # Check if oracle is running (jq returns "true"/"false")
     local running
@@ -2962,7 +3155,7 @@ send_summary() {
         --arg footer "$(build_footer)" \
         --arg ts "$timestamp" \
         '{embeds: [{title: $title, description: $desc, color: $color, footer: {text: $footer}, timestamp: $ts}]}')
-    discord_post "$payload"
+    discord_post "$payload" now
 }
 
 # ============================================================================
@@ -3018,16 +3211,20 @@ check_digidollar_active() {
 }
 
 run_checks() {
+    outbox_flush              # v2.11.5: first, before anything can return early
     check_digidollar_active   # v2.5: must run before oracle-dependent checks
     # v2.11.4: a dead process has its own card, so its passes don't count
     # toward Node Not Answering when the daemon comes back and loads.
-    check_daemon || { rm -f "$STATE_DIR/rpc_fail_streak"; return; }
+    # v2.11.5: nor toward Oracle Not Running.
+    check_daemon || { rm -f "$STATE_DIR/rpc_fail_streak" "$STATE_DIR/oracle_fail_streak"; return; }
     if check_rpc; then        # v2.11.4: skip what needs RPC when there is none
         check_oracle
         check_chain
         check_peers
         check_peer_versions   # v2.11.0: Check 14 — alert + debounce owner
         maybe_check_price     # v2.7.0: PRICE_CHECK_EVERY gate around Check 5
+    else
+        rm -f "$STATE_DIR/oracle_fail_streak"   # v2.11.5: that outage has its own card
     fi
     check_disk
     check_debuglog            # v2.7.0: Check 13 — debug.log watchdog
@@ -3059,11 +3256,26 @@ case "$ACTION_FLAG" in
         fi
         # v2.5.4: label lives in the title only (send_discord prefixes
         # NETWORK_LABEL) — no more "Mainnet — ... Mainnet monitor..." doubling.
+        # v2.11.5: say what Discord answered. A test card is never queued.
+        DISCORD_NO_OUTBOX=true
         alert_blue "🔧 Test Alert" "Oracle monitor is configured and working! $(date)"
-        echo "Check your Discord channel."
         if [ "${EMAIL_ENABLED}" = "true" ]; then
             echo "(Email is enabled — a test email was sent too. To test email alone: $0 --test-email)"
         fi
+        case "$DISCORD_CODE" in
+            2??)
+                echo "✓ Discord accepted the test card. Check your channel." ;;
+            000|"")
+                echo "✗ No answer from Discord. Check the connection, and DISCORD_WEBHOOK in: $CONFIG_FILE"
+                exit 1 ;;
+            401|403|404)
+                echo "✗ Discord refused the card (HTTP $DISCORD_CODE). The webhook was deleted or the URL is wrong."
+                echo "  Set DISCORD_WEBHOOK in: $CONFIG_FILE"
+                exit 1 ;;
+            *)
+                echo "✗ Discord did not take the card (HTTP $DISCORD_CODE). Try again in a few minutes."
+                exit 1 ;;
+        esac
         ;;
     --test-email)
         echo "Testing email configuration..."

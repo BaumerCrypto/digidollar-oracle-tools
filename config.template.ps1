@@ -251,6 +251,13 @@ $PRICE_CHECK_EVERY = 1
 # your node normally takes longer than that to load, raise it. 0 = never.
 $RPC_FAIL_PASSES = 3
 
+# ---- Oracle Not Running (v2.11.5-win.1+) ----
+# The node answers RPC but listoracle fails. After this many failed 5-minute
+# passes in a row, one red card, and one green card when it answers again.
+# 2 passes is 5 to 10 minutes. 1 = alert on the first miss (how it worked
+# before v2.11.5). 0 = never.
+$ORACLE_FAIL_PASSES = 2
+
 # ---- Alert Thresholds ----
 $MIN_PEERS           = 3     # Minimum peer count before alerting
 $MIN_DISK_GB         = 5     # Minimum free disk space (GB) before alerting
